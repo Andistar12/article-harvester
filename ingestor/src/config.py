@@ -1,0 +1,104 @@
+"""Configuration loader for the RSS article ingestor."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+@dataclass(frozen=True)
+class FeedConfig:
+    name: str
+    url: str
+    category: str = "general"
+    enabled: bool = True
+    max_items_per_run: int | None = None
+    skip_sponsors: bool | None = None
+
+
+@dataclass(frozen=True)
+class Settings:
+    poll_interval_seconds: int = 900
+    request_timeout_seconds: float = 20.0
+    concurrency: int = 4
+    max_items_per_feed_per_run: int = 15
+    skip_sponsors: bool = True
+    fetch_full_html: bool = True
+    fallback_to_rss_summary: bool = True
+    output_dir: Path = Path("/data/articles")
+    state_db: Path = Path("/data/state/ingestor.db")
+    oikb_trigger_url: str | None = None
+    oikb_api_key: str | None = None
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    settings: Settings = field(default_factory=Settings)
+    feeds: list[FeedConfig] = field(default_factory=list)
+
+
+def _env_int(name: str, default: int) -> int:
+    val = os.getenv(name)
+    return int(val) if val not in (None, "") else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    val = os.getenv(name)
+    if val is None or val == "":
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def load_config(path: str | Path | None = None) -> AppConfig:
+    config_path = Path(path or os.getenv("FEEDS_CONFIG", "/app/feeds.yaml"))
+    if not config_path.exists():
+        raise FileNotFoundError(f"Feeds config not found: {config_path}")
+
+    raw: dict[str, Any] = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    s_raw: dict[str, Any] = raw.get("settings") or {}
+
+    settings = Settings(
+        poll_interval_seconds=_env_int(
+            "POLL_INTERVAL_SECONDS", int(s_raw.get("poll_interval_seconds", 900))
+        ),
+        request_timeout_seconds=float(s_raw.get("request_timeout_seconds", 20.0)),
+        concurrency=int(s_raw.get("concurrency", 4)),
+        max_items_per_feed_per_run=_env_int(
+            "MAX_ITEMS_PER_FEED_PER_RUN",
+            int(s_raw.get("max_items_per_feed_per_run", 15)),
+        ),
+        skip_sponsors=_env_bool("SKIP_SPONSORS", bool(s_raw.get("skip_sponsors", True))),
+        fetch_full_html=bool(s_raw.get("fetch_full_html", True)),
+        fallback_to_rss_summary=bool(s_raw.get("fallback_to_rss_summary", True)),
+        output_dir=Path(os.getenv("OUTPUT_DIR") or s_raw.get("output_dir", "/data/articles")),
+        state_db=Path(os.getenv("STATE_DB") or s_raw.get("state_db", "/data/state/ingestor.db")),
+        oikb_trigger_url=os.getenv("OIKB_TRIGGER_URL") or None,
+        oikb_api_key=os.getenv("OIKB_API_KEY") or None,
+    )
+
+    feeds: list[FeedConfig] = []
+    for item in raw.get("feeds") or []:
+        feeds.append(
+            FeedConfig(
+                name=str(item["name"]),
+                url=str(item["url"]),
+                category=str(item.get("category", "general")),
+                enabled=bool(item.get("enabled", True)),
+                max_items_per_run=(
+                    int(item["max_items_per_run"])
+                    if item.get("max_items_per_run") is not None
+                    else None
+                ),
+                skip_sponsors=(
+                    bool(item["skip_sponsors"])
+                    if item.get("skip_sponsors") is not None
+                    else None
+                ),
+            )
+        )
+
+    return AppConfig(settings=settings, feeds=feeds)

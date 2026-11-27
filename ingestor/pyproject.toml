@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "article-ingester"
+version = "0.1.0"
+description = "RSS feed poller and HTML-to-Markdown article extractor for Open WebUI + oikb"
+requires-python = ">=3.12"
+dependencies = [
+  "beautifulsoup4>=4.12.3",
+  "feedparser>=6.0.11",
+  "httpx>=0.27.2",
+  "pyyaml>=6.0.2",
+  "trafilatura>=1.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+]
+
+[tool.setuptools]
+package-dir = {"ingestor" = "src"}
+packages = ["ingestor"]

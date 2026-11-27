@@ -1,0 +1,11 @@
+defaults:
+  interval: 15m
+  concurrency: 2
+  filter:
+    include: ["**/*.md", "**/*.txt"]
+    max-size: 10mb
+
+sources:
+  - name: articles
+    source: /data/articles
+    kb-id: ${KB_ID}

@@ -1,0 +1,19 @@
+settings:
+  poll_interval_seconds: 900       # Poll feeds every 15 minutes
+  request_timeout_seconds: 20      # HTTP timeout for feeds and article HTML
+  concurrency: 4                   # Concurrent article downloads
+  max_items_per_feed_per_run: 15   # Cap per poll (0 = unlimited)
+  skip_sponsors: true              # Skip items marked (Sponsor) or paid-newsletter links
+  fetch_full_html: true            # Fetch article URL and extract Markdown via trafilatura
+  fallback_to_rss_summary: true    # Keep RSS summary if target HTML blocks scraping/paywalls
+  output_dir: /data/articles
+  state_db: /data/state/ingestor.db
+
+feeds:
+  - name: tldr-newsletter
+    url: https://bullrich.dev/tldr-rss/feed.rss
+    category: tech-digest
+    enabled: true
+    # Optional per-feed overrides:
+    # max_items_per_run: 15
+    # skip_sponsors: true
