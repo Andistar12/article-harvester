@@ -1,8 +1,9 @@
-"""Unit tests for the RSS article ingestor."""
+"""Unit tests for the RSS article harvester."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,12 +12,13 @@ import httpx
 import pytest
 import yaml
 
+from ingestor.bootstrap import ensure_open_webui_folder, render_oikb_config
 from ingestor.config import AppConfig, FeedConfig, Settings, load_config
 from ingestor.fetcher import (
     ExtractedArticle,
     FeedEntry,
     canonicalize_url,
-    is_sponsored,
+    matches_exclude_keywords,
     parse_feed_bytes,
     unescape_url,
 )
@@ -52,19 +54,28 @@ def test_unescape_and_canonicalize_url() -> None:
     assert canonicalize_url(raw) == "https://engineering.example.com/posts/eval?id=42"
 
 
-def test_parse_feed_filters_sponsors_and_keeps_real_query_params() -> None:
-    entries = parse_feed_bytes(SAMPLE_RSS, skip_sponsors=True)
+def test_parse_feed_filters_exclude_keywords_and_keeps_real_query_params() -> None:
+    entries = parse_feed_bytes(
+        SAMPLE_RSS,
+        exclude_keywords=("(sponsor)", "[sponsor]", "utm_medium=paid-newsletter"),
+    )
     assert len(entries) == 1
     assert entries[0].title == "Agent Evaluation: Best Practices"
     assert entries[0].canonical_url == "https://engineering.example.com/posts/agent-evals?id=42"
     assert entries[0].published_at == "2026-11-26T12:00:00+00:00"
     assert entries[0].rss_summary == "How teams benchmark AI agents in production."
 
+    all_entries = parse_feed_bytes(SAMPLE_RSS)
+    assert len(all_entries) == 2
 
-def test_is_sponsored() -> None:
-    assert is_sponsored("Cool Product (Sponsor)", "https://x.com/a")
-    assert is_sponsored("Cool Product", "https://x.com/a?utm_medium=paid-newsletter")
-    assert not is_sponsored("Engineering Hiring Guide", "https://blog.example.com/hiring")
+
+def test_matches_exclude_keywords() -> None:
+    assert matches_exclude_keywords("Cool Product (Sponsor)", "https://x.com/a", ["(sponsor)"])
+    assert matches_exclude_keywords("Cool Product", "https://x.com/a?UTM_MEDIUM=PAID-NEWSLETTER", ["utm_medium=paid-newsletter"])
+    assert matches_exclude_keywords("Weekly Hiring Roundup", "https://x.com/a", ["hiring"])
+    assert not matches_exclude_keywords("Engineering Guide", "https://blog.example.com/guide", ["(sponsor)", "hiring"])
+    assert not matches_exclude_keywords("Anything", "https://x.com/a", ["", "   "])
+    assert not matches_exclude_keywords("Anything", "https://x.com/a", ())
 
 
 def test_render_markdown_valid_frontmatter(tmp_path: Path) -> None:
@@ -127,6 +138,109 @@ def test_load_config_retention_days(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setenv("RETENTION_DAYS", "30")
     assert load_config(cfg_path).settings.retention_days == 30
+
+
+def test_load_config_per_feed_exclude_keywords(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "feeds.yaml"
+    cfg_path.write_text(
+        """
+feeds:
+  - name: feed-a
+    url: https://example.com/a.xml
+    exclude_keywords:
+      - "(sponsor)"
+      - "utm_medium=paid-newsletter"
+  - name: feed-b
+    url: https://example.com/b.xml
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    assert cfg.feeds[0].exclude_keywords == ("(sponsor)", "utm_medium=paid-newsletter")
+    assert cfg.feeds[1].exclude_keywords == ()
+
+    cfg_path.write_text(
+        """
+feeds:
+  - name: bad-feed
+    url: https://example.com/bad.xml
+    exclude_keywords:
+      key: value
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="exclude_keywords"):
+        load_config(cfg_path)
+
+
+def test_process_feed_applies_exclude_keywords_per_feed(tmp_path: Path) -> None:
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Test Feed</title>
+    <item>
+      <title>Podcast Episode: Agents</title>
+      <pubDate>Thu, 26 Nov 2026 12:00:00 GMT</pubDate>
+      <link>https://example.com/podcast-1</link>
+      <description>Audio episode.</description>
+    </item>
+    <item>
+      <title>Deep Dive on Evals</title>
+      <pubDate>Thu, 26 Nov 2026 12:00:00 GMT</pubDate>
+      <link>https://example.com/evals?ref=promo</link>
+      <description>Eval article.</description>
+    </item>
+  </channel>
+</rss>
+"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=rss_xml)
+
+    config = AppConfig(
+        settings=Settings(
+            fetch_full_html=False,
+            output_dir=tmp_path / "articles",
+            state_db=tmp_path / "state.db",
+            retention_days=0,
+        ),
+        feeds=[
+            FeedConfig(
+                name="filtered-feed",
+                url="https://feed.example.com/a.xml",
+                exclude_keywords=("podcast", "ref=promo"),
+            ),
+            FeedConfig(
+                name="unfiltered-feed",
+                url="https://feed.example.com/b.xml",
+            ),
+        ],
+    )
+
+    async def _run() -> tuple[int, int]:
+        db = StateStore(config.settings.state_db)
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                w1 = await process_feed(client, db, config, config.feeds[0])
+                w2 = await process_feed(client, db, config, config.feeds[1])
+                return w1, w2
+        finally:
+            db.close()
+
+    written_filtered, written_unfiltered = asyncio.run(_run())
+    assert written_filtered == 0
+    assert written_unfiltered == 2
+
+
+def test_render_oikb_config() -> None:
+    rendered = render_oikb_config(kb_id="kb-123", interval="10m", concurrency=4, max_size="5mb")
+    parsed = yaml.safe_load(rendered)
+    assert parsed["defaults"]["interval"] == "10m"
+    assert parsed["defaults"]["concurrency"] == 4
+    assert parsed["defaults"]["filter"]["max-size"] == "5mb"
+    assert parsed["sources"] == [
+        {"name": "articles", "source": "/data/articles", "kb-id": "kb-123"}
+    ]
 
 
 def test_state_store_migrates_legacy_schema(tmp_path: Path) -> None:
@@ -364,3 +478,89 @@ def test_run_once_triggers_oikb_when_articles_expire(
     assert written == 0
     assert triggered == ["http://oikb:8080/sync/articles"]
     assert not expired_file.exists()
+
+
+def test_ensure_open_webui_folder_creates_folder_with_kb() -> None:
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        calls.append((request.method, request.url.path, body))
+        if request.method == "GET" and request.url.path == "/api/v1/folders/":
+            return httpx.Response(200, json=[])
+        if request.method == "POST" and request.url.path == "/api/v1/folders/":
+            return httpx.Response(200, json={"id": "folder-1", "name": "Tech Articles"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+    with httpx.Client(base_url="http://open-webui:8080", transport=httpx.MockTransport(handler)) as client:
+        folder_id = ensure_open_webui_folder(
+            client,
+            headers={"Authorization": "Bearer tok"},
+            folder_name="Tech Articles",
+            kb_id="kb-1",
+            kb_name="Tech Articles",
+        )
+
+    assert folder_id == "folder-1"
+    assert calls == [
+        ("GET", "/api/v1/folders/", None),
+        (
+            "POST",
+            "/api/v1/folders/",
+            {
+                "name": "Tech Articles",
+                "data": {"files": [{"type": "collection", "id": "kb-1", "name": "Tech Articles"}]},
+            },
+        ),
+    ]
+
+
+def test_ensure_open_webui_folder_updates_existing_folder_and_is_idempotent() -> None:
+    attached = False
+    updates: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attached
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        if request.method == "GET" and request.url.path == "/api/v1/folders/":
+            return httpx.Response(200, json=[{"id": "folder-1", "name": "Tech Articles", "parent_id": None}])
+        if request.method == "GET" and request.url.path == "/api/v1/folders/folder-1":
+            files = [{"type": "file", "id": "file-99", "name": "notes.md"}]
+            if attached:
+                files.append({"type": "collection", "id": "kb-1", "name": "Tech Articles"})
+            return httpx.Response(200, json={"id": "folder-1", "name": "Tech Articles", "data": {"files": files}})
+        if request.method == "POST" and request.url.path == "/api/v1/folders/folder-1/update":
+            assert body is not None
+            updates.append(body)
+            attached = True
+            return httpx.Response(200, json={"id": "folder-1", "name": "Tech Articles"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+    with httpx.Client(base_url="http://open-webui:8080", transport=httpx.MockTransport(handler)) as client:
+        first_id = ensure_open_webui_folder(
+            client,
+            headers={"Authorization": "Bearer tok"},
+            folder_name="Tech Articles",
+            kb_id="kb-1",
+            kb_name="Tech Articles",
+        )
+        second_id = ensure_open_webui_folder(
+            client,
+            headers={"Authorization": "Bearer tok"},
+            folder_name="Tech Articles",
+            kb_id="kb-1",
+            kb_name="Tech Articles",
+        )
+
+    assert first_id == "folder-1"
+    assert second_id == "folder-1"
+    assert updates == [
+        {
+            "data": {
+                "files": [
+                    {"type": "file", "id": "file-99", "name": "notes.md"},
+                    {"type": "collection", "id": "kb-1", "name": "Tech Articles"},
+                ]
+            }
+        }
+    ]

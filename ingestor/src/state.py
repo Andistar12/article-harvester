@@ -1,4 +1,4 @@
-"""SQLite state tracking for ingested articles."""
+"""SQLite state tracking for harvested articles."""
 
 from __future__ import annotations
 

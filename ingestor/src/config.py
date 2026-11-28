@@ -1,4 +1,4 @@
-"""Configuration loader for the RSS article ingestor."""
+"""Configuration loader for the RSS article harvester."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ class FeedConfig:
     category: str = "general"
     enabled: bool = True
     max_items_per_run: int | None = None
-    skip_sponsors: bool | None = None
+    exclude_keywords: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -26,7 +26,6 @@ class Settings:
     request_timeout_seconds: float = 20.0
     concurrency: int = 4
     max_items_per_feed_per_run: int = 15
-    skip_sponsors: bool = True
     fetch_full_html: bool = True
     fallback_to_rss_summary: bool = True
     output_dir: Path = Path("/data/articles")
@@ -47,11 +46,14 @@ def _env_int(name: str, default: int) -> int:
     return int(val) if val not in (None, "") else default
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    val = os.getenv(name)
-    if val is None or val == "":
-        return default
-    return val.strip().lower() in {"1", "true", "yes", "on"}
+def _parse_keywords(raw: Any, feed_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return (raw,) if raw.strip() else ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(k) for k in raw if k is not None and str(k).strip())
+    raise ValueError(f"Feed '{feed_name}': exclude_keywords must be a list of strings")
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
@@ -72,7 +74,6 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             "MAX_ITEMS_PER_FEED_PER_RUN",
             int(s_raw.get("max_items_per_feed_per_run", 15)),
         ),
-        skip_sponsors=_env_bool("SKIP_SPONSORS", bool(s_raw.get("skip_sponsors", True))),
         fetch_full_html=bool(s_raw.get("fetch_full_html", True)),
         fallback_to_rss_summary=bool(s_raw.get("fallback_to_rss_summary", True)),
         output_dir=Path(os.getenv("OUTPUT_DIR") or s_raw.get("output_dir", "/data/articles")),
@@ -87,9 +88,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
     feeds: list[FeedConfig] = []
     for item in raw.get("feeds") or []:
+        name = str(item["name"])
         feeds.append(
             FeedConfig(
-                name=str(item["name"]),
+                name=name,
                 url=str(item["url"]),
                 category=str(item.get("category", "general")),
                 enabled=bool(item.get("enabled", True)),
@@ -98,11 +100,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
                     if item.get("max_items_per_run") is not None
                     else None
                 ),
-                skip_sponsors=(
-                    bool(item["skip_sponsors"])
-                    if item.get("skip_sponsors") is not None
-                    else None
-                ),
+                exclude_keywords=_parse_keywords(item.get("exclude_keywords"), name),
             )
         )
 

@@ -1,4 +1,4 @@
-"""Markdown writer for ingested articles."""
+"""Markdown writer for harvested articles."""
 
 from __future__ import annotations
 

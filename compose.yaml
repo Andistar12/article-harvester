@@ -1,7 +1,7 @@
 services:
   pgvector:
     image: pgvector/pgvector:pg16
-    container_name: article-ingester-pgvector
+    container_name: article-harvester-pgvector
     environment:
       - POSTGRES_USER=openwebui
       - POSTGRES_PASSWORD=${PGVECTOR_PASSWORD:?Set PGVECTOR_PASSWORD in .env}
@@ -18,7 +18,7 @@ services:
 
   ollama:
     image: ollama/ollama:latest
-    container_name: article-ingester-ollama
+    container_name: article-harvester-ollama
     ports:
       - "${OLLAMA_PORT:-11434}:11434"
     volumes:
@@ -35,7 +35,7 @@ services:
 
   open-webui:
     image: ghcr.io/open-webui/open-webui:${OPEN_WEBUI_TAG:-main-slim}
-    container_name: article-ingester-open-webui
+    container_name: article-harvester-open-webui
     ports:
       - "${OPEN_WEBUI_PORT:-3000}:8080"
     environment:
@@ -73,12 +73,10 @@ services:
       start_period: 20s
 
   bootstrap:
-    build:
-      context: ./ingestor
     image: ghcr.io/andistar12/article-harvester:${ARTICLE_HARVESTER_TAG:-latest}
-    container_name: article-ingester-bootstrap
+    container_name: article-harvester-bootstrap
     user: "0:0"
-    entrypoint: ["python", "/scripts/bootstrap.py"]
+    entrypoint: ["python", "-m", "ingestor.bootstrap"]
     environment:
       - OLLAMA_URL=http://ollama:11434
       - OPEN_WEBUI_URL=http://open-webui:8080
@@ -88,12 +86,14 @@ services:
       - ADMIN_EMAIL=${ADMIN_EMAIL:?Set ADMIN_EMAIL in .env}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
       - KB_NAME=${KB_NAME:-Tech Articles}
-      - KB_DESCRIPTION=${KB_DESCRIPTION:-Automatically ingested software engineering & AI articles from RSS feeds.}
+      - KB_DESCRIPTION=${KB_DESCRIPTION:-Automatically harvested software engineering & AI articles from RSS feeds.}
+      - FOLDER_NAME=${FOLDER_NAME:-}
       - OPEN_WEBUI_API_KEY=${OPEN_WEBUI_API_KEY:-}
       - KB_ID=${KB_ID:-}
+      - OIKB_SYNC_INTERVAL=${OIKB_SYNC_INTERVAL:-15m}
       - SHARED_ENV_PATH=/shared/oikb.env
+      - SHARED_OIKB_CONFIG_PATH=/shared/oikb.yaml
     volumes:
-      - ./scripts:/scripts:ro
       - ./data:/data
       - shared_config:/shared
       - oikb_state:/oikb_state
@@ -106,11 +106,11 @@ services:
 
   oikb:
     image: ghcr.io/open-webui/oikb:latest
-    container_name: article-ingester-oikb
+    container_name: article-harvester-oikb
     entrypoint: ["/bin/sh", "-c"]
     command:
       [
-        "set -a && . /shared/oikb.env && set +a && exec oikb daemon --config /data/.oikb.yaml --port 8080",
+        "set -a && . /shared/oikb.env && set +a && exec oikb daemon --config /shared/oikb.yaml --port 8080",
       ]
     ports:
       - "${OIKB_PORT:-8080}:8080"
@@ -119,7 +119,6 @@ services:
       - OIKB_API_KEY=${OIKB_API_KEY:-}
       - LOG_FORMAT=text
     volumes:
-      - ./oikb.yaml:/data/.oikb.yaml:ro
       - ./data/articles:/data/articles:ro
       - shared_config:/shared:ro
       - oikb_state:/home/appuser/.oikb
@@ -140,11 +139,9 @@ services:
       retries: 12
       start_period: 10s
 
-  ingestor:
-    build:
-      context: ./ingestor
+  article-harvester:
     image: ghcr.io/andistar12/article-harvester:${ARTICLE_HARVESTER_TAG:-latest}
-    container_name: article-ingester-ingestor
+    container_name: article-harvester
     command: ["--config", "/app/feeds.yaml"]
     environment:
       - FEEDS_CONFIG=/app/feeds.yaml

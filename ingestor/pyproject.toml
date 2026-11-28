@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "article-ingester"
+name = "article-harvester"
 version = "0.1.0"
-description = "RSS feed poller and HTML-to-Markdown article extractor for Open WebUI + oikb"
+description = "RSS feed poller and HTML-to-Markdown article harvester for Open WebUI + oikb"
 requires-python = ">=3.12"
 dependencies = [
   "beautifulsoup4>=4.12.3",

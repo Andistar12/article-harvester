@@ -8,80 +8,117 @@ A Docker Compose + Python system that continuously ingests software engineering 
 RSS Feeds (feeds.yaml)
    │
    ▼  (poll + trafilatura HTML→Markdown + SQLite dedup)
-ingestor  ──writes──▶  ./data/articles/<feed>/*.md
-   │                        │
-   │ POST /sync/articles    │ read-only mount
-   ▼                        ▼
-oikb daemon  ──syncs──▶  Open WebUI  ◀──vectors──▶  pgvector (Postgres)
-                             │
-                             ▼ (embeddings + RAG chat)
-                           Ollama (nomic-embed-text + qwen2.5:3b)
+article-harvester  ──writes──▶  ./data/articles/<feed>/*.md
+   │                                 │
+   │ POST /sync/articles             │ read-only mount
+   ▼                                 ▼
+oikb daemon  ────syncs────▶  Open WebUI  ◀──vectors──▶  pgvector (Postgres)
+                                 │
+                                 ▼ (embeddings + RAG chat)
+                               Ollama (nomic-embed-text + qwen2.5:3b)
 ```
 
 ### Services (`compose.yaml`)
-- **`pgvector`** (`pgvector/pgvector:pg16`): Vector storage for Open WebUI's chunked embeddings.
-- **`ollama`** (`ollama/ollama:latest`): Local embedding (`nomic-embed-text`) and chat (`qwen2.5:3b`) models.
-- **`open-webui`** (`ghcr.io/open-webui/open-webui:main-slim`): Knowledge Base + RAG chat UI on `http://localhost:3000`.
-- **`bootstrap`** (one-shot init): Waits for Ollama & Open WebUI, pulls models, creates/verifies the local admin user + API key + Knowledge Base (`Tech Articles`), and writes `/shared/oikb.env`.
-- **`oikb`** (`ghcr.io/open-webui/oikb:latest`): Runs `oikb daemon` on `http://localhost:8080`, syncing `./data/articles` into the Open WebUI Knowledge Base on schedule and on webhook trigger from `ingestor`.
-- **`ingestor`** (`ghcr.io/andistar12/article-harvester:latest`, built from `./ingestor`): Configurable Python RSS poller (`feedparser` + `httpx` + `trafilatura`) with URL canonicalization, sponsor filtering, RSS-summary fallback for paywalled/JS-only pages, and SQLite deduplication (`./data/state/ingestor.db`).
+- **`pgvector`** (`pgvector/pgvector:pg16`, container `article-harvester-pgvector`): Vector storage for Open WebUI's chunked embeddings.
+- **`ollama`** (`ollama/ollama:latest`, container `article-harvester-ollama`): Local embedding (`nomic-embed-text`) and chat (`qwen2.5:3b`) models.
+- **`open-webui`** (`ghcr.io/open-webui/open-webui:main-slim`, container `article-harvester-open-webui`): Knowledge Base + RAG chat UI on `http://localhost:3000`.
+- **`bootstrap`** (`ghcr.io/andistar12/article-harvester:latest`, container `article-harvester-bootstrap`): One-shot init container that waits for Ollama & Open WebUI, pulls models, creates/verifies the Open WebUI admin user + API key + Knowledge Base (`Tech Articles`) + a chat folder with that KB pre-attached, and writes `oikb` credentials/config into the shared volume.
+- **`oikb`** (`ghcr.io/open-webui/oikb:latest`, container `article-harvester-oikb`): Runs `oikb daemon` on `http://localhost:8080`, syncing `./data/articles` into the Open WebUI Knowledge Base on schedule and on webhook trigger from `article-harvester`.
+- **`article-harvester`** (`ghcr.io/andistar12/article-harvester:latest`, container `article-harvester`): Configurable Python RSS poller (`feedparser` + `httpx` + `trafilatura`) with URL canonicalization, per-feed keyword filtering, RSS-summary fallback for paywalled/JS-only pages, publication-date retention pruning, and SQLite deduplication (`./data/state/ingestor.db`).
 
-## Quick Start
+## Quick Start (No Repo Clone Required)
 
-1. **Create your local config files** (both `.env` and `feeds.yaml` are gitignored):
+You only need **Docker** and **Docker Compose v2**—everything runs from prebuilt container images.
 
-   ```bash
-   cp .env.example .env
-   cp feeds.example.yaml feeds.yaml
-   ```
-
-2. **Edit `.env`** and set non-placeholder values for:
-   - `PGVECTOR_PASSWORD`
-   - `WEBUI_SECRET_KEY`
-   - `ADMIN_EMAIL` and `ADMIN_PASSWORD`
-
-3. **Start the stack** (builds `./ingestor` locally or pulls `ghcr.io/andistar12/article-harvester` if available):
+1. **Create a workspace directory and download the 3 runtime config files**:
 
    ```bash
-   docker compose up -d --build
+   mkdir article-harvester && cd article-harvester
+   curl -fsSLO https://raw.githubusercontent.com/Andistar12/article-harvester/main/compose.yaml
+   curl -fsSL https://raw.githubusercontent.com/Andistar12/article-harvester/main/.env.example -o .env
+   curl -fsSL https://raw.githubusercontent.com/Andistar12/article-harvester/main/feeds.example.yaml -o feeds.yaml
    ```
 
-   On first boot, `bootstrap` pulls the Ollama models, creates your Open WebUI user + Knowledge Base, `ingestor` fetches articles from `feeds.yaml` into `./data/articles/`, and `oikb` syncs them into Open WebUI + `pgvector`.
+2. **Edit `.env`** and replace all `change-me-*` placeholders:
+   - `PGVECTOR_PASSWORD`: Postgres password for `pgvector`
+   - `WEBUI_SECRET_KEY`: Random secret string for Open WebUI sessions
+   - `ADMIN_EMAIL` and `ADMIN_PASSWORD`: Initial Open WebUI admin credentials (created automatically on first boot)
 
-4. **Query your Knowledge Base**:
+   Optional settings in `.env` include `OLLAMA_EMBED_MODEL`, `OLLAMA_CHAT_MODEL`, `KB_NAME`, `FOLDER_NAME`, `OPEN_WEBUI_PORT`, `OLLAMA_PORT`, `OIKB_PORT`, and `OIKB_SYNC_INTERVAL`.
+
+3. **Review `feeds.yaml`** and add or customize the RSS feeds you want to harvest (see [Configuration](#configuration) below).
+
+4. **Start the stack**:
+
+   ```bash
+   docker compose up -d
+   ```
+
+   Watch first-boot initialization (pulling Ollama models and provisioning Open WebUI):
+
+   ```bash
+   docker compose logs -f bootstrap
+   ```
+
+   Once `bootstrap` exits with status `0`, `oikb` and `article-harvester` start automatically.
+
+5. **Query your Knowledge Base**:
    - Open **http://localhost:3000** and sign in with `ADMIN_EMAIL` / `ADMIN_PASSWORD` from `.env`.
-   - Select `qwen2.5:3b`, type `#` in the chat input to attach **`Tech Articles`**, and ask research questions (e.g., *"What do the ingested articles say about multiagent coding?"*).
+   - Start a chat inside the **`Tech Articles`** folder in the sidebar (pre-configured with the Knowledge Base attached), or select a model and type `#` to attach **`Tech Articles`** in any chat (e.g., *"What do the articles say about multiagent coding?"*).
    - Check `oikb` sync history at **http://localhost:8080/history** or inspect extracted Markdown files under `./data/articles/`.
 
 ## Configuration
 
 ### RSS Feeds (`feeds.yaml`)
 
-Start from `feeds.example.yaml`:
-
 ```yaml
 settings:
-  poll_interval_seconds: 900
-  max_items_per_feed_per_run: 15
-  skip_sponsors: true
-  retention_days: 180
+  poll_interval_seconds: 900       # Poll feeds every 15 minutes
+  request_timeout_seconds: 20      # HTTP timeout for feeds and article HTML
+  concurrency: 4                   # Concurrent article downloads
+  max_items_per_feed_per_run: 15   # Cap per poll (0 = unlimited)
+  fetch_full_html: true            # Fetch article URL and extract Markdown via trafilatura
+  fallback_to_rss_summary: true    # Keep RSS summary if target HTML blocks scraping/paywalls
+  output_dir: /data/articles
+  state_db: /data/state/ingestor.db
+  retention_days: 180              # Expire articles older than N days by publication date (0 = keep forever)
 
 feeds:
   - name: tldr-newsletter
     url: https://bullrich.dev/tldr-rss/feed.rss
     category: tech-digest
     enabled: true
+    # Case-insensitive substrings matched against entry title and URL
+    exclude_keywords:
+      - "(sponsor)"
+      - "[sponsor]"
+      - "utm_medium=paid-newsletter"
+    # Optional per-feed overrides:
+    # max_items_per_run: 15
 ```
 
-Articles whose publication date is older than `retention_days` (default `180`, set `0` to disable) are skipped during polling and removed from `./data/articles/` so `oikb` prunes them from Open WebUI and `pgvector`.
+- **Per-feed keyword filtering (`exclude_keywords`)**: Each feed can define a list of keywords. Any RSS item whose **title** or **URL** contains one of those substrings (case-insensitive) is skipped before downloading or saving.
+- **Retention (`retention_days`)**: Articles whose publication date is older than `retention_days` (default `180`, set `0` to disable) are skipped during polling and removed from `./data/articles/` so `oikb` prunes them from Open WebUI and `pgvector`.
 
-Add more entries under `feeds:` and restart `ingestor`:
+### Common Operations
 
 ```bash
-docker compose restart ingestor
+# Reload feeds.yaml after adding/editing feeds
+docker compose restart article-harvester
+
+# Run a single poll pass and exit
+docker compose run --rm article-harvester --config /app/feeds.yaml --once
+
+# Trigger an immediate oikb sync
+curl -X POST http://localhost:8080/sync/articles
+
+# Update container images
+docker compose pull && docker compose up -d
 ```
 
-## Local Development
+## Local Development (From Source)
+
+If you cloned the repository to modify `article-harvester`:
 
 ### Run Unit Tests
 
@@ -101,17 +138,12 @@ Or inside Docker with zero host Python dependencies:
 docker run --rm -v "$PWD/ingestor":/app -w /app python:3.12-slim sh -c "pip install -q .[dev] && pytest -v"
 ```
 
-### Run One-Off Ingestor Poll / Manual Sync
+### Build and Run Local Changes
+
+Use `compose.build.yaml` alongside `compose.yaml` to build `bootstrap` and `article-harvester` from `./ingestor`:
 
 ```bash
-# Run a single poll pass and exit
-docker compose run --rm ingestor --config /app/feeds.yaml --once
-
-# Rebuild after editing ingestor/src/*
-docker compose up -d --build ingestor
-
-# Trigger oikb sync manually
-curl -X POST http://localhost:8080/sync/articles
+docker compose -f compose.yaml -f compose.build.yaml up -d --build
 ```
 
 ### Container Image Publishing (GitHub Actions / GHCR)

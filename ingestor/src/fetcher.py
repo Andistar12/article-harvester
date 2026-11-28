@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+from collections.abc import Sequence
 import html
 import logging
 import re
@@ -88,14 +89,20 @@ def canonicalize_url(url: str) -> str:
     return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, new_query, ""))
 
 
-def is_sponsored(title: str, raw_url: str) -> bool:
+def matches_exclude_keywords(
+    title: str,
+    raw_url: str,
+    keywords: Sequence[str],
+) -> bool:
+    if not keywords:
+        return False
     t = title.lower()
     u = raw_url.lower()
-    return (
-        "(sponsor)" in t
-        or "[sponsor]" in t
-        or "utm_medium=paid-newsletter" in u
-    )
+    for kw in keywords:
+        needle = kw.lower()
+        if needle.strip() and (needle in t or needle in u):
+            return True
+    return False
 
 
 def clean_html_snippet(raw_html: str) -> str:
@@ -114,7 +121,10 @@ def _parse_published(entry: dict) -> str | None:
     return None
 
 
-def parse_feed_bytes(content: bytes, skip_sponsors: bool = True) -> list[FeedEntry]:
+def parse_feed_bytes(
+    content: bytes,
+    exclude_keywords: Sequence[str] = (),
+) -> list[FeedEntry]:
     parsed = feedparser.parse(content)
     results: list[FeedEntry] = []
     seen_in_feed: set[str] = set()
@@ -126,7 +136,7 @@ def parse_feed_bytes(content: bytes, skip_sponsors: bool = True) -> list[FeedEnt
         if not raw_link:
             continue
 
-        if skip_sponsors and is_sponsored(title, raw_link):
+        if matches_exclude_keywords(title, raw_link, exclude_keywords):
             continue
 
         canonical = canonicalize_url(raw_link)
@@ -154,10 +164,14 @@ def parse_feed_bytes(content: bytes, skip_sponsors: bool = True) -> list[FeedEnt
     return results
 
 
-async def fetch_feed(client: httpx.AsyncClient, feed_url: str, skip_sponsors: bool) -> list[FeedEntry]:
+async def fetch_feed(
+    client: httpx.AsyncClient,
+    feed_url: str,
+    exclude_keywords: Sequence[str] = (),
+) -> list[FeedEntry]:
     resp = await client.get(feed_url, follow_redirects=True)
     resp.raise_for_status()
-    return parse_feed_bytes(resp.content, skip_sponsors=skip_sponsors)
+    return parse_feed_bytes(resp.content, exclude_keywords=exclude_keywords)
 
 
 def _extract_markdown_sync(html_text: str, url: str) -> tuple[str | None, str | None, str | None]:

@@ -1,0 +1,8 @@
+services:
+  bootstrap:
+    build:
+      context: ./ingestor
+
+  article-harvester:
+    build:
+      context: ./ingestor

@@ -1,4 +1,4 @@
-"""CLI and polling daemon for the RSS article ingestor."""
+"""CLI and polling daemon for the RSS article harvester."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
 )
-logger = logging.getLogger("ingestor")
+logger = logging.getLogger("article-harvester")
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
@@ -118,11 +118,6 @@ async def process_feed(
     feed: FeedConfig,
     now: datetime | None = None,
 ) -> int:
-    skip_sponsors = (
-        feed.skip_sponsors
-        if feed.skip_sponsors is not None
-        else config.settings.skip_sponsors
-    )
     max_items = (
         feed.max_items_per_run
         if feed.max_items_per_run is not None
@@ -131,7 +126,11 @@ async def process_feed(
     cutoff = retention_cutoff(config.settings.retention_days, now=now)
 
     logger.info("Polling feed '%s' (%s)", feed.name, feed.url)
-    entries = await fetch_feed(client, feed.url, skip_sponsors=skip_sponsors)
+    entries = await fetch_feed(
+        client,
+        feed.url,
+        exclude_keywords=feed.exclude_keywords,
+    )
     unseen_all = [e for e in entries if not state.is_seen(e.canonical_url)]
     unseen = [e for e in unseen_all if is_within_retention(e.published_at, cutoff)]
     skipped_old = len(unseen_all) - len(unseen)
@@ -249,11 +248,11 @@ async def run_daemon(config_path: str | None) -> None:
         except asyncio.TimeoutError:
             continue
 
-    logger.info("Ingestor shutting down cleanly.")
+    logger.info("Article harvester shutting down cleanly.")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="RSS article ingestor")
+    parser = argparse.ArgumentParser(description="RSS article harvester")
     parser.add_argument("--config", default=None, help="Path to feeds.yaml")
     parser.add_argument(
         "--once",

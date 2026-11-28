@@ -1,1 +1,1 @@
-"""Article ingestor package."""
+"""Article harvester package."""
