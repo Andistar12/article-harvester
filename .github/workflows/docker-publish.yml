@@ -18,18 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: ingestor/pyproject.toml
+          enable-cache: true
+          cache-dependency-glob: ingestor/uv.lock
 
       - name: Install dependencies and run unit tests
         working-directory: ingestor
-        run: |
-          python -m pip install --upgrade pip
-          pip install ".[dev]"
-          pytest -v
+        run: uv run --locked pytest -v
 
   build-and-push:
     needs: test

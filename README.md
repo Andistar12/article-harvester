@@ -123,14 +123,17 @@ If you cloned the repository to modify `article-harvester`:
 
 ### Run Unit Tests
 
-Using Python 3.12 locally (with a virtualenv):
+Using [uv](https://docs.astral.sh/uv/) (automatically provisions Python 3.12 and `.venv` with no Docker container required):
 
 ```bash
 cd ingestor
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-pytest -v
+uv run pytest -v
+```
+
+Or from the repository root:
+
+```bash
+uv run --directory ingestor pytest -v
 ```
 
 Or inside Docker with zero host Python dependencies:

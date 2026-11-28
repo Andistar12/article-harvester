@@ -20,6 +20,14 @@ dev = [
   "pytest>=8.3.0",
 ]
 
+[dependency-groups]
+dev = [
+  "pytest>=8.3.0",
+]
+
 [tool.setuptools]
 package-dir = {"ingestor" = "src"}
 packages = ["ingestor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
