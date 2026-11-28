@@ -22,7 +22,8 @@ from ingestor.fetcher import (
     parse_feed_bytes,
     unescape_url,
 )
-from ingestor.main import expire_old_articles, process_feed, run_once
+from ingestor.main import expire_old_articles, main, process_feed, run_once
+from ingestor.notifier import format_failure_message, send_error_webhook
 from ingestor.state import StateStore
 from ingestor.writer import build_article_path, render_markdown
 
@@ -564,3 +565,245 @@ def test_ensure_open_webui_folder_updates_existing_folder_and_is_idempotent() ->
             }
         }
     ]
+
+
+def test_load_config_error_webhook_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_path = tmp_path / "feeds.yaml"
+    cfg_path.write_text("feeds: []\n", encoding="utf-8")
+    monkeypatch.delenv("ERROR_WEBHOOK_URL", raising=False)
+    assert load_config(cfg_path).settings.error_webhook_url is None
+
+    cfg_path.write_text(
+        "settings:\n  error_webhook_url: https://hooks.slack.com/services/YAML/URL\nfeeds: []\n",
+        encoding="utf-8",
+    )
+    assert load_config(cfg_path).settings.error_webhook_url == "https://hooks.slack.com/services/YAML/URL"
+
+    # Empty env var (like compose.yaml `${ERROR_WEBHOOK_URL:-}`) does not clobber YAML
+    monkeypatch.setenv("ERROR_WEBHOOK_URL", "   ")
+    assert load_config(cfg_path).settings.error_webhook_url == "https://hooks.slack.com/services/YAML/URL"
+
+    # Explicit env var overrides YAML
+    monkeypatch.setenv("ERROR_WEBHOOK_URL", "https://hooks.slack.com/services/ENV/OVERRIDE")
+    assert load_config(cfg_path).settings.error_webhook_url == "https://hooks.slack.com/services/ENV/OVERRIDE"
+
+
+def test_format_and_send_error_webhook() -> None:
+    delivered_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert str(request.url) == "https://hooks.slack.com/services/T00/B00/XXX"
+        delivered_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, text="ok")
+
+    async def _run() -> tuple[bool, bool, bool]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            noop_url = await send_error_webhook(None, ["boom"], client=client)
+            noop_empty = await send_error_webhook("https://hooks.slack.com/services/T00/B00/XXX", [], client=client)
+            sent = await send_error_webhook(
+                "https://hooks.slack.com/services/T00/B00/XXX",
+                ["Feed 'bad' (https://bad.example/rss): TimeoutError: timed out"],
+                written=2,
+                expired=1,
+                client=client,
+            )
+            return noop_url, noop_empty, sent
+
+    noop_url, noop_empty, sent = asyncio.run(_run())
+    assert not noop_url
+    assert not noop_empty
+    assert sent
+    assert len(delivered_payloads) == 1
+    text = delivered_payloads[0]["text"]
+    assert "article-harvester ingest job failed" in text
+    assert "Errors (1):" in text
+    assert "Feed 'bad' (https://bad.example/rss): TimeoutError: timed out" in text
+    assert "2 article(s) written, 1 expired" in text
+
+
+def test_send_error_webhook_handles_delivery_failure_and_truncates() -> None:
+    long_errors = [f"Error #{i}: " + ("x" * 600) for i in range(20)]
+    msg = format_failure_message(long_errors, timestamp=datetime(2026, 11, 27, 0, 0, tzinfo=timezone.utc))
+    assert len(msg) <= 3500
+    assert msg.endswith("... (truncated)")
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="internal error")
+
+    async def _run() -> bool:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(failing_handler)) as client:
+            return await send_error_webhook(
+                "https://hooks.slack.com/services/T00/B00/XXX",
+                ["Feed failed"],
+                client=client,
+            )
+
+    assert asyncio.run(_run()) is False
+
+
+def test_run_once_sends_single_slack_webhook_on_feed_and_oikb_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    webhook_calls: list[dict] = []
+
+    async def fake_send_webhook(
+        webhook_url: str | None,
+        errors,
+        *,
+        written: int | None = None,
+        expired: int | None = None,
+        **kwargs,
+    ) -> bool:
+        webhook_calls.append(
+            {
+                "url": webhook_url,
+                "errors": list(errors),
+                "written": written,
+                "expired": expired,
+            }
+        )
+        return True
+
+    async def fake_process_feed(client, state, config, feed):
+        if feed.name == "good-feed":
+            return 2
+        raise httpx.ReadTimeout(f"timed out fetching {feed.name}")
+
+    async def fake_trigger(trigger_url: str, api_key: str | None) -> str | None:
+        return f"oikb sync ({trigger_url}): HTTPStatusError: 503 Service Unavailable"
+
+    monkeypatch.setattr("ingestor.main.send_error_webhook", fake_send_webhook)
+    monkeypatch.setattr("ingestor.main.process_feed", fake_process_feed)
+    monkeypatch.setattr("ingestor.main.trigger_oikb_sync", fake_trigger)
+
+    config = AppConfig(
+        settings=Settings(
+            output_dir=tmp_path / "articles",
+            state_db=tmp_path / "state.db",
+            retention_days=0,
+            oikb_trigger_url="http://oikb:8080/sync/articles",
+            error_webhook_url="https://hooks.slack.com/services/TEST",
+        ),
+        feeds=[
+            FeedConfig(name="good-feed", url="https://good.example/rss"),
+            FeedConfig(name="bad-feed-1", url="https://bad1.example/rss"),
+            FeedConfig(name="bad-feed-2", url="https://bad2.example/rss"),
+        ],
+    )
+
+    written = asyncio.run(run_once(config))
+    assert written == 2
+    assert len(webhook_calls) == 1
+    assert webhook_calls[0]["url"] == "https://hooks.slack.com/services/TEST"
+    assert webhook_calls[0]["written"] == 2
+    assert webhook_calls[0]["expired"] == 0
+    assert len(webhook_calls[0]["errors"]) == 3
+    assert "bad-feed-1" in webhook_calls[0]["errors"][0]
+    assert "bad-feed-2" in webhook_calls[0]["errors"][1]
+    assert "oikb sync" in webhook_calls[0]["errors"][2]
+
+
+def test_run_once_does_not_send_webhook_on_clean_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    webhook_calls: list[dict] = []
+
+    async def fake_send_webhook(*args, **kwargs) -> bool:
+        webhook_calls.append({"args": args, "kwargs": kwargs})
+        return True
+
+    async def fake_process_feed(client, state, config, feed):
+        return 1
+
+    monkeypatch.setattr("ingestor.main.send_error_webhook", fake_send_webhook)
+    monkeypatch.setattr("ingestor.main.process_feed", fake_process_feed)
+
+    config = AppConfig(
+        settings=Settings(
+            output_dir=tmp_path / "articles",
+            state_db=tmp_path / "state.db",
+            retention_days=0,
+            error_webhook_url="https://hooks.slack.com/services/TEST",
+        ),
+        feeds=[FeedConfig(name="good-feed", url="https://good.example/rss")],
+    )
+
+    assert asyncio.run(run_once(config)) == 1
+    assert webhook_calls == []
+
+
+def test_run_once_notifies_and_reraises_on_fatal_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    webhook_calls: list[dict] = []
+
+    async def fake_send_webhook(webhook_url, errors, **kwargs) -> bool:
+        webhook_calls.append({"url": webhook_url, "errors": list(errors)})
+        return True
+
+    def broken_expire(*args, **kwargs) -> int:
+        raise RuntimeError("disk I/O error")
+
+    monkeypatch.setattr("ingestor.main.send_error_webhook", fake_send_webhook)
+    monkeypatch.setattr("ingestor.main.expire_old_articles", broken_expire)
+
+    config = AppConfig(
+        settings=Settings(
+            output_dir=tmp_path / "articles",
+            state_db=tmp_path / "state.db",
+            retention_days=180,
+            error_webhook_url="https://hooks.slack.com/services/TEST",
+        ),
+        feeds=[],
+    )
+
+    with pytest.raises(RuntimeError, match="disk I/O error"):
+        asyncio.run(run_once(config))
+
+    assert len(webhook_calls) == 1
+    assert "disk I/O error" in webhook_calls[0]["errors"][0]
+
+
+def test_main_once_exits_nonzero_and_alerts_on_config_or_feed_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    webhook_calls: list[dict] = []
+
+    async def fake_send_webhook(webhook_url, errors, **kwargs) -> bool:
+        webhook_calls.append({"url": webhook_url, "errors": list(errors)})
+        return True
+
+    monkeypatch.setattr("ingestor.main.send_error_webhook", fake_send_webhook)
+    monkeypatch.setenv("ERROR_WEBHOOK_URL", "https://hooks.slack.com/services/ENV")
+
+    # Missing config file
+    rc = main(["--config", str(tmp_path / "missing.yaml"), "--once"])
+    assert rc == 1
+    assert len(webhook_calls) == 1
+    assert webhook_calls[0]["url"] == "https://hooks.slack.com/services/ENV"
+    assert "Configuration load" in webhook_calls[0]["errors"][0]
+
+    # Valid config with failing feed
+    cfg_path = tmp_path / "feeds.yaml"
+    cfg_path.write_text(
+        f"""
+settings:
+  output_dir: {tmp_path / "articles"}
+  state_db: {tmp_path / "state.db"}
+  retention_days: 0
+feeds:
+  - name: broken-feed
+    url: https://broken.example/rss
+""",
+        encoding="utf-8",
+    )
+
+    async def fake_process_feed(client, state, config, feed):
+        raise ValueError("bad xml")
+
+    monkeypatch.setattr("ingestor.main.process_feed", fake_process_feed)
+    rc2 = main(["--config", str(cfg_path), "--once"])
+    assert rc2 == 1
+    assert len(webhook_calls) == 2
+    assert "broken-feed" in webhook_calls[1]["errors"][0]

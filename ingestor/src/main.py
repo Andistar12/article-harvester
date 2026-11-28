@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import dataclass
 import logging
+import os
 import signal
 import sys
 from datetime import datetime, timedelta, timezone
@@ -14,6 +16,7 @@ import httpx
 
 from ingestor.config import AppConfig, FeedConfig, load_config
 from ingestor.fetcher import extract_article, fetch_feed
+from ingestor.notifier import send_error_webhook
 from ingestor.state import StateStore
 from ingestor.writer import write_article
 
@@ -191,22 +194,36 @@ async def process_feed(
     return written
 
 
-async def trigger_oikb_sync(trigger_url: str, api_key: str | None) -> None:
+async def trigger_oikb_sync(trigger_url: str, api_key: str | None) -> str | None:
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(trigger_url, headers=headers)
             resp.raise_for_status()
             logger.info("Triggered oikb sync (%s): %s", trigger_url, resp.text[:200])
+            return None
     except Exception as exc:
         logger.warning("Failed to trigger oikb sync (%s): %s", trigger_url, exc)
+        return f"oikb sync ({trigger_url}): {type(exc).__name__}: {exc}"
 
 
-async def run_once(config: AppConfig) -> int:
-    state = StateStore(config.settings.state_db)
+@dataclass(frozen=True)
+class RunResult:
+    written: int
+    expired: int
+    errors: tuple[str, ...]
+    fatal_error: Exception | None = None
+
+
+async def _run_once(config: AppConfig) -> RunResult:
+    state: StateStore | None = None
     total_written = 0
     total_expired = 0
+    errors: list[str] = []
+    fatal_error: Exception | None = None
+
     try:
+        state = StateStore(config.settings.state_db)
         total_expired = expire_old_articles(
             state=state,
             output_dir=config.settings.output_dir,
@@ -221,15 +238,66 @@ async def run_once(config: AppConfig) -> int:
                     total_written += await process_feed(client, state, config, feed)
                 except Exception as exc:
                     logger.exception("Error polling feed '%s': %s", feed.name, exc)
+                    errors.append(
+                        f"Feed '{feed.name}' ({feed.url}): {type(exc).__name__}: {exc}"
+                    )
+    except Exception as exc:
+        logger.exception("Ingest run failed: %s", exc)
+        errors.append(f"Ingest run: {type(exc).__name__}: {exc}")
+        fatal_error = exc
     finally:
-        state.close()
+        if state is not None:
+            state.close()
 
-    if (total_written > 0 or total_expired > 0) and config.settings.oikb_trigger_url:
-        await trigger_oikb_sync(
-            config.settings.oikb_trigger_url,
-            config.settings.oikb_api_key,
+    if (
+        fatal_error is None
+        and (total_written > 0 or total_expired > 0)
+        and config.settings.oikb_trigger_url
+    ):
+        try:
+            oikb_err = await trigger_oikb_sync(
+                config.settings.oikb_trigger_url,
+                config.settings.oikb_api_key,
+            )
+        except Exception as exc:
+            oikb_err = (
+                f"oikb sync ({config.settings.oikb_trigger_url}): "
+                f"{type(exc).__name__}: {exc}"
+            )
+        if oikb_err:
+            errors.append(oikb_err)
+
+    if errors:
+        await send_error_webhook(
+            config.settings.error_webhook_url,
+            errors,
+            written=total_written,
+            expired=total_expired,
         )
-    return total_written
+
+    return RunResult(
+        written=total_written,
+        expired=total_expired,
+        errors=tuple(errors),
+        fatal_error=fatal_error,
+    )
+
+
+async def run_once(config: AppConfig) -> int:
+    result = await _run_once(config)
+    if result.fatal_error is not None:
+        raise result.fatal_error
+    return result.written
+
+
+def _fallback_poll_interval() -> int:
+    raw = os.getenv("POLL_INTERVAL_SECONDS", "").strip()
+    if raw:
+        try:
+            return max(10, int(raw))
+        except ValueError:
+            pass
+    return 900
 
 
 async def run_daemon(config_path: str | None) -> None:
@@ -239,9 +307,20 @@ async def run_daemon(config_path: str | None) -> None:
         loop.add_signal_handler(sig, stop_event.set)
 
     while not stop_event.is_set():
-        config = load_config(config_path)
-        await run_once(config)
-        interval = max(10, config.settings.poll_interval_seconds)
+        interval = _fallback_poll_interval()
+        try:
+            config = load_config(config_path)
+            interval = max(10, config.settings.poll_interval_seconds)
+        except Exception as exc:
+            logger.exception("Failed to load config: %s", exc)
+            cfg_label = config_path or os.getenv("FEEDS_CONFIG", "/app/feeds.yaml")
+            await send_error_webhook(
+                os.getenv("ERROR_WEBHOOK_URL", "").strip() or None,
+                [f"Configuration load ({cfg_label}): {type(exc).__name__}: {exc}"],
+            )
+        else:
+            await _run_once(config)
+
         logger.info("Sleeping %ds until next poll", interval)
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
@@ -262,9 +341,21 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.once:
-        config = load_config(args.config)
-        asyncio.run(run_once(config))
-        return 0
+        try:
+            config = load_config(args.config)
+        except Exception as exc:
+            logger.exception("Failed to load config: %s", exc)
+            cfg_label = args.config or os.getenv("FEEDS_CONFIG", "/app/feeds.yaml")
+            asyncio.run(
+                send_error_webhook(
+                    os.getenv("ERROR_WEBHOOK_URL", "").strip() or None,
+                    [f"Configuration load ({cfg_label}): {type(exc).__name__}: {exc}"],
+                )
+            )
+            return 1
+
+        result = asyncio.run(_run_once(config))
+        return 1 if result.errors else 0
 
     asyncio.run(run_daemon(args.config))
     return 0

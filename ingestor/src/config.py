@@ -33,6 +33,7 @@ class Settings:
     retention_days: int = 180
     oikb_trigger_url: str | None = None
     oikb_api_key: str | None = None
+    error_webhook_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,15 @@ class AppConfig:
 def _env_int(name: str, default: int) -> int:
     val = os.getenv(name)
     return int(val) if val not in (None, "") else default
+
+
+def _env_str(name: str, default: str | None = None) -> str | None:
+    val = os.getenv(name)
+    if val is not None and val.strip():
+        return val.strip()
+    if default is not None and str(default).strip():
+        return str(default).strip()
+    return None
 
 
 def _parse_keywords(raw: Any, feed_name: str) -> tuple[str, ...]:
@@ -84,6 +94,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         ),
         oikb_trigger_url=os.getenv("OIKB_TRIGGER_URL") or None,
         oikb_api_key=os.getenv("OIKB_API_KEY") or None,
+        error_webhook_url=_env_str("ERROR_WEBHOOK_URL", s_raw.get("error_webhook_url")),
     )
 
     feeds: list[FeedConfig] = []

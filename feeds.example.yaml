@@ -8,6 +8,7 @@ settings:
   output_dir: /data/articles
   state_db: /data/state/ingestor.db
   retention_days: 180              # Expire articles older than N days by publication date (0 = keep forever)
+  # error_webhook_url: ""          # Optional Slack-compatible webhook URL (prefer ERROR_WEBHOOK_URL in .env)
 
 feeds:
   - name: tldr-newsletter

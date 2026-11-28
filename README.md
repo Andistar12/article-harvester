@@ -44,7 +44,7 @@ You only need **Docker** and **Docker Compose v2**—everything runs from prebui
    - `WEBUI_SECRET_KEY`: Random secret string for Open WebUI sessions
    - `ADMIN_EMAIL` and `ADMIN_PASSWORD`: Initial Open WebUI admin credentials (created automatically on first boot)
 
-   Optional settings in `.env` include `OLLAMA_EMBED_MODEL`, `OLLAMA_CHAT_MODEL`, `KB_NAME`, `FOLDER_NAME`, `OPEN_WEBUI_PORT`, `OLLAMA_PORT`, `OIKB_PORT`, and `OIKB_SYNC_INTERVAL`.
+   Optional settings in `.env` include `OLLAMA_EMBED_MODEL`, `OLLAMA_CHAT_MODEL`, `KB_NAME`, `FOLDER_NAME`, `OPEN_WEBUI_PORT`, `OLLAMA_PORT`, `OIKB_PORT`, `OIKB_SYNC_INTERVAL`, and `ERROR_WEBHOOK_URL`.
 
 3. **Review `feeds.yaml`** and add or customize the RSS feeds you want to harvest (see [Configuration](#configuration) below).
 
@@ -99,6 +99,7 @@ feeds:
 
 - **Per-feed keyword filtering (`exclude_keywords`)**: Each feed can define a list of keywords. Any RSS item whose **title** or **URL** contains one of those substrings (case-insensitive) is skipped before downloading or saving.
 - **Retention (`retention_days`)**: Articles whose publication date is older than `retention_days` (default `180`, set `0` to disable) are skipped during polling and removed from `./data/articles/` so `oikb` prunes them from Open WebUI and `pgvector`.
+- **Error Alerting (`ERROR_WEBHOOK_URL`)**: Set `ERROR_WEBHOOK_URL` in `.env` (or `settings.error_webhook_url` in `feeds.yaml`) to a Slack-compatible incoming webhook URL to receive a summary alert whenever an ingest job run encounters errors (feed polling failures, `oikb` sync trigger failures, configuration errors, or fatal run errors).
 
 ### Common Operations
 

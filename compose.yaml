@@ -150,6 +150,7 @@ services:
       - POLL_INTERVAL_SECONDS=${POLL_INTERVAL_SECONDS:-}
       - MAX_ITEMS_PER_FEED_PER_RUN=${MAX_ITEMS_PER_FEED_PER_RUN:-}
       - RETENTION_DAYS=${RETENTION_DAYS:-}
+      - ERROR_WEBHOOK_URL=${ERROR_WEBHOOK_URL:-}
     volumes:
       - ./feeds.yaml:/app/feeds.yaml:ro
       - ./data:/data
