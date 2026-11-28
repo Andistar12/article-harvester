@@ -31,6 +31,7 @@ class Settings:
     fallback_to_rss_summary: bool = True
     output_dir: Path = Path("/data/articles")
     state_db: Path = Path("/data/state/ingestor.db")
+    retention_days: int = 180
     oikb_trigger_url: str | None = None
     oikb_api_key: str | None = None
 
@@ -76,6 +77,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         fallback_to_rss_summary=bool(s_raw.get("fallback_to_rss_summary", True)),
         output_dir=Path(os.getenv("OUTPUT_DIR") or s_raw.get("output_dir", "/data/articles")),
         state_db=Path(os.getenv("STATE_DB") or s_raw.get("state_db", "/data/state/ingestor.db")),
+        retention_days=_env_int(
+            "RETENTION_DAYS",
+            int(s_raw.get("retention_days", 180)),
+        ),
         oikb_trigger_url=os.getenv("OIKB_TRIGGER_URL") or None,
         oikb_api_key=os.getenv("OIKB_API_KEY") or None,
     )

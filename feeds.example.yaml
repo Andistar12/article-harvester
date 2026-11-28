@@ -8,6 +8,7 @@ settings:
   fallback_to_rss_summary: true    # Keep RSS summary if target HTML blocks scraping/paywalls
   output_dir: /data/articles
   state_db: /data/state/ingestor.db
+  retention_days: 180              # Expire articles older than N days by publication date (0 = keep forever)
 
 feeds:
   - name: tldr-newsletter

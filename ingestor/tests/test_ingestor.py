@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
+import httpx
+import pytest
 import yaml
 
+from ingestor.config import AppConfig, FeedConfig, Settings, load_config
 from ingestor.fetcher import (
     ExtractedArticle,
     FeedEntry,
@@ -14,6 +20,7 @@ from ingestor.fetcher import (
     parse_feed_bytes,
     unescape_url,
 )
+from ingestor.main import expire_old_articles, process_feed, run_once
 from ingestor.state import StateStore
 from ingestor.writer import build_article_path, render_markdown
 
@@ -107,3 +114,253 @@ def test_state_store_roundtrip(tmp_path: Path) -> None:
         assert db.count() == 1
     finally:
         db.close()
+
+
+def test_load_config_retention_days(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_path = tmp_path / "feeds.yaml"
+    cfg_path.write_text("feeds: []\n", encoding="utf-8")
+    monkeypatch.delenv("RETENTION_DAYS", raising=False)
+    assert load_config(cfg_path).settings.retention_days == 180
+
+    cfg_path.write_text("settings:\n  retention_days: 90\nfeeds: []\n", encoding="utf-8")
+    assert load_config(cfg_path).settings.retention_days == 90
+
+    monkeypatch.setenv("RETENTION_DAYS", "30")
+    assert load_config(cfg_path).settings.retention_days == 30
+
+
+def test_state_store_migrates_legacy_schema(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE ingested_articles (
+            canonical_url   TEXT PRIMARY KEY,
+            feed_name       TEXT NOT NULL,
+            title           TEXT NOT NULL,
+            published_at    TEXT,
+            file_path       TEXT NOT NULL,
+            content_source  TEXT NOT NULL,
+            fetch_error     TEXT,
+            ingested_at     TEXT NOT NULL
+        );
+        INSERT INTO ingested_articles VALUES (
+            'https://example.com/legacy',
+            'tldr',
+            'Legacy',
+            '2026-01-01T00:00:00+00:00',
+            '/data/articles/tldr/legacy.md',
+            'full_article',
+            NULL,
+            '2026-01-02T00:00:00+00:00'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = StateStore(db_path)
+    try:
+        assert db.is_seen("https://example.com/legacy")
+        assert db.count() == 1
+        active = db.list_active_articles()
+        assert len(active) == 1
+        assert active[0].canonical_url == "https://example.com/legacy"
+
+        assert db.mark_expired(["https://example.com/legacy"]) == 1
+        assert db.count() == 0
+        assert db.count(include_expired=True) == 1
+        assert db.is_seen("https://example.com/legacy")
+    finally:
+        db.close()
+
+
+def test_expire_old_articles_uses_publication_date_and_prunes_empty_dirs(tmp_path: Path) -> None:
+    output_dir = tmp_path / "articles"
+    old_dir = output_dir / "old-feed"
+    keep_dir = output_dir / "keep-feed"
+    old_dir.mkdir(parents=True)
+    keep_dir.mkdir(parents=True)
+
+    old_file = old_dir / "old.md"
+    old_file.write_text("old", encoding="utf-8")
+    missing_file = old_dir / "already-gone.md"
+    recent_pub_old_ingest_file = keep_dir / "recent_pub.md"
+    recent_pub_old_ingest_file.write_text("keep", encoding="utf-8")
+    undated_old_file = keep_dir / "undated_old.md"
+    undated_old_file.write_text("undated old", encoding="utf-8")
+
+    db = StateStore(tmp_path / "state.db")
+    try:
+        # Expired by published_at (> 180 days before 2026-11-27)
+        db.mark_ingested(
+            canonical_url="https://example.com/old",
+            feed_name="old-feed",
+            title="Old",
+            published_at="2026-05-01T00:00:00+00:00",
+            file_path=old_file,
+            content_source="full_article",
+        )
+        # Expired by published_at, file already absent on disk
+        db.mark_ingested(
+            canonical_url="https://example.com/missing",
+            feed_name="old-feed",
+            title="Missing",
+            published_at="2026-04-01T00:00:00+00:00",
+            file_path=missing_file,
+            content_source="full_article",
+        )
+        # Kept because published_at is within 180 days (even if ingested_at were older)
+        db.mark_ingested(
+            canonical_url="https://example.com/recent-pub",
+            feed_name="keep-feed",
+            title="Recent Pub",
+            published_at="2026-09-01T00:00:00+00:00",
+            file_path=recent_pub_old_ingest_file,
+            content_source="full_article",
+        )
+        db._conn.execute(
+            "UPDATE ingested_articles SET ingested_at = ? WHERE canonical_url = ?",
+            ("2025-01-01T00:00:00+00:00", "https://example.com/recent-pub"),
+        )
+        # Undated article falls back to ingested_at
+        db.mark_ingested(
+            canonical_url="https://example.com/undated-old",
+            feed_name="keep-feed",
+            title="Undated Old",
+            published_at=None,
+            file_path=undated_old_file,
+            content_source="full_article",
+        )
+        db._conn.execute(
+            "UPDATE ingested_articles SET ingested_at = ? WHERE canonical_url = ?",
+            ("2026-01-01T00:00:00+00:00", "https://example.com/undated-old"),
+        )
+        db._conn.commit()
+
+        now = datetime(2026, 11, 27, 0, 0, tzinfo=timezone.utc)
+
+        # retention_days=0 disables expiration
+        assert expire_old_articles(db, output_dir, retention_days=0, now=now) == 0
+        assert old_file.exists()
+
+        expired = expire_old_articles(db, output_dir, retention_days=180, now=now)
+        assert expired == 3
+        assert not old_file.exists()
+        assert not old_dir.exists()
+        assert output_dir.exists()
+        assert keep_dir.exists()
+        assert recent_pub_old_ingest_file.exists()
+        assert not undated_old_file.exists()
+        assert db.count() == 1
+        assert db.count(include_expired=True) == 4
+        assert db.is_seen("https://example.com/old")
+    finally:
+        db.close()
+
+
+def test_process_feed_skips_entries_older_than_retention(tmp_path: Path) -> None:
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Test Feed</title>
+    <item>
+      <title>Old Post</title>
+      <pubDate>Sun, 01 Mar 2026 00:00:00 GMT</pubDate>
+      <link>https://example.com/old-post</link>
+      <description>Old summary.</description>
+    </item>
+    <item>
+      <title>Recent Post</title>
+      <pubDate>Thu, 26 Nov 2026 12:00:00 GMT</pubDate>
+      <link>https://example.com/recent-post</link>
+      <description>Recent summary.</description>
+    </item>
+  </channel>
+</rss>
+"""
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if str(request.url) == "https://feed.example.com/rss.xml":
+            return httpx.Response(200, content=rss_xml)
+        raise AssertionError(f"Unexpected HTTP request: {request.url}")
+
+    config = AppConfig(
+        settings=Settings(
+            fetch_full_html=False,
+            output_dir=tmp_path / "articles",
+            state_db=tmp_path / "state.db",
+            retention_days=180,
+        ),
+        feeds=[FeedConfig(name="test", url="https://feed.example.com/rss.xml")],
+    )
+
+    async def _run() -> int:
+        db = StateStore(config.settings.state_db)
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                return await process_feed(
+                    client,
+                    db,
+                    config,
+                    config.feeds[0],
+                    now=datetime(2026, 11, 27, 0, 0, tzinfo=timezone.utc),
+                )
+        finally:
+            db.close()
+
+    written = asyncio.run(_run())
+    assert written == 1
+    assert requested_urls == ["https://feed.example.com/rss.xml"]
+
+    db = StateStore(config.settings.state_db)
+    try:
+        assert db.is_seen("https://example.com/recent-post")
+        assert not db.is_seen("https://example.com/old-post")
+    finally:
+        db.close()
+
+
+def test_run_once_triggers_oikb_when_articles_expire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output_dir = tmp_path / "articles"
+    feed_dir = output_dir / "tldr"
+    feed_dir.mkdir(parents=True)
+    expired_file = feed_dir / "expired.md"
+    expired_file.write_text("expired", encoding="utf-8")
+
+    db_path = tmp_path / "state.db"
+    db = StateStore(db_path)
+    db.mark_ingested(
+        canonical_url="https://example.com/expired",
+        feed_name="tldr",
+        title="Expired",
+        published_at="2020-01-01T00:00:00+00:00",
+        file_path=expired_file,
+        content_source="full_article",
+    )
+    db.close()
+
+    triggered: list[str] = []
+
+    async def fake_trigger(trigger_url: str, api_key: str | None) -> None:
+        triggered.append(trigger_url)
+
+    monkeypatch.setattr("ingestor.main.trigger_oikb_sync", fake_trigger)
+
+    config = AppConfig(
+        settings=Settings(
+            output_dir=output_dir,
+            state_db=db_path,
+            retention_days=180,
+            oikb_trigger_url="http://oikb:8080/sync/articles",
+        ),
+        feeds=[],
+    )
+    written = asyncio.run(run_once(config))
+    assert written == 0
+    assert triggered == ["http://oikb:8080/sync/articles"]
+    assert not expired_file.exists()

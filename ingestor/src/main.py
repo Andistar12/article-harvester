@@ -7,6 +7,8 @@ import asyncio
 import logging
 import signal
 import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
 
@@ -22,11 +24,99 @@ logging.basicConfig(
 logger = logging.getLogger("ingestor")
 
 
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def retention_cutoff(retention_days: int, now: datetime | None = None) -> datetime | None:
+    if retention_days <= 0:
+        return None
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    return ref - timedelta(days=retention_days)
+
+
+def is_within_retention(published_at: str | None, cutoff: datetime | None) -> bool:
+    if cutoff is None:
+        return True
+    pub_dt = _parse_iso_datetime(published_at)
+    if pub_dt is None:
+        return True
+    return pub_dt >= cutoff
+
+
+def _prune_empty_parents(file_path: Path, root_dir: Path) -> None:
+    try:
+        resolved_root = root_dir.resolve()
+        current = file_path.resolve().parent
+    except OSError:
+        return
+
+    while current != resolved_root and resolved_root in current.parents:
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        current = current.parent
+
+
+def expire_old_articles(
+    state: StateStore,
+    output_dir: Path,
+    retention_days: int,
+    now: datetime | None = None,
+) -> int:
+    cutoff = retention_cutoff(retention_days, now=now)
+    if cutoff is None:
+        return 0
+
+    expired_urls: list[str] = []
+    for article in state.list_active_articles():
+        ref_dt = _parse_iso_datetime(article.published_at) or _parse_iso_datetime(
+            article.ingested_at
+        )
+        if ref_dt is None or ref_dt >= cutoff:
+            continue
+
+        try:
+            article.file_path.unlink(missing_ok=True)
+            _prune_empty_parents(article.file_path, output_dir)
+        except OSError as exc:
+            logger.warning(
+                "Failed to remove expired article file %s: %s",
+                article.file_path,
+                exc,
+            )
+            continue
+
+        expired_urls.append(article.canonical_url)
+
+    if expired_urls:
+        state.mark_expired(expired_urls)
+        logger.info(
+            "Expired %d article(s) older than %d day(s) (active tracked=%d)",
+            len(expired_urls),
+            retention_days,
+            state.count(),
+        )
+    return len(expired_urls)
+
+
 async def process_feed(
     client: httpx.AsyncClient,
     state: StateStore,
     config: AppConfig,
     feed: FeedConfig,
+    now: datetime | None = None,
 ) -> int:
     skip_sponsors = (
         feed.skip_sponsors
@@ -38,10 +128,20 @@ async def process_feed(
         if feed.max_items_per_run is not None
         else config.settings.max_items_per_feed_per_run
     )
+    cutoff = retention_cutoff(config.settings.retention_days, now=now)
 
     logger.info("Polling feed '%s' (%s)", feed.name, feed.url)
     entries = await fetch_feed(client, feed.url, skip_sponsors=skip_sponsors)
-    unseen = [e for e in entries if not state.is_seen(e.canonical_url)]
+    unseen_all = [e for e in entries if not state.is_seen(e.canonical_url)]
+    unseen = [e for e in unseen_all if is_within_retention(e.published_at, cutoff)]
+    skipped_old = len(unseen_all) - len(unseen)
+    if skipped_old > 0:
+        logger.info(
+            "Feed '%s': skipped %d article(s) published more than %d day(s) ago",
+            feed.name,
+            skipped_old,
+            config.settings.retention_days,
+        )
     if max_items > 0:
         unseen = unseen[:max_items]
 
@@ -106,7 +206,13 @@ async def trigger_oikb_sync(trigger_url: str, api_key: str | None) -> None:
 async def run_once(config: AppConfig) -> int:
     state = StateStore(config.settings.state_db)
     total_written = 0
+    total_expired = 0
     try:
+        total_expired = expire_old_articles(
+            state=state,
+            output_dir=config.settings.output_dir,
+            retention_days=config.settings.retention_days,
+        )
         timeout = httpx.Timeout(config.settings.request_timeout_seconds)
         async with httpx.AsyncClient(timeout=timeout) as client:
             for feed in config.feeds:
@@ -119,7 +225,7 @@ async def run_once(config: AppConfig) -> int:
     finally:
         state.close()
 
-    if total_written > 0 and config.settings.oikb_trigger_url:
+    if (total_written > 0 or total_expired > 0) and config.settings.oikb_trigger_url:
         await trigger_oikb_sync(
             config.settings.oikb_trigger_url,
             config.settings.oikb_api_key,

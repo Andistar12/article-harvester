@@ -64,6 +64,7 @@ settings:
   poll_interval_seconds: 900
   max_items_per_feed_per_run: 15
   skip_sponsors: true
+  retention_days: 180
 
 feeds:
   - name: tldr-newsletter
@@ -71,6 +72,8 @@ feeds:
     category: tech-digest
     enabled: true
 ```
+
+Articles whose publication date is older than `retention_days` (default `180`, set `0` to disable) are skipped during polling and removed from `./data/articles/` so `oikb` prunes them from Open WebUI and `pgvector`.
 
 Add more entries under `feeds:` and restart `ingestor`:
 

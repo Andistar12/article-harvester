@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,10 +18,19 @@ CREATE TABLE IF NOT EXISTS ingested_articles (
     file_path       TEXT NOT NULL,
     content_source  TEXT NOT NULL,
     fetch_error     TEXT,
-    ingested_at     TEXT NOT NULL
+    ingested_at     TEXT NOT NULL,
+    expired_at      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ingested_feed ON ingested_articles(feed_name);
 """
+
+
+@dataclass(frozen=True)
+class StoredArticle:
+    canonical_url: str
+    published_at: str | None
+    ingested_at: str
+    file_path: Path
 
 
 class StateStore:
@@ -29,7 +40,19 @@ class StateStore:
         self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        columns = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(ingested_articles)").fetchall()
+        }
+        if "expired_at" not in columns:
+            self._conn.execute("ALTER TABLE ingested_articles ADD COLUMN expired_at TEXT")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ingested_expired ON ingested_articles(expired_at)"
+        )
 
     def close(self) -> None:
         self._conn.close()
@@ -72,6 +95,48 @@ class StateStore:
         )
         self._conn.commit()
 
-    def count(self) -> int:
-        row = self._conn.execute("SELECT COUNT(*) FROM ingested_articles").fetchone()
+    def list_active_articles(self) -> list[StoredArticle]:
+        rows = self._conn.execute(
+            """
+            SELECT canonical_url, published_at, ingested_at, file_path
+            FROM ingested_articles
+            WHERE expired_at IS NULL
+            """
+        ).fetchall()
+        return [
+            StoredArticle(
+                canonical_url=row[0],
+                published_at=row[1],
+                ingested_at=row[2],
+                file_path=Path(row[3]),
+            )
+            for row in rows
+        ]
+
+    def mark_expired(
+        self,
+        canonical_urls: Sequence[str],
+        expired_at: str | None = None,
+    ) -> int:
+        if not canonical_urls:
+            return 0
+        now = expired_at or datetime.now(timezone.utc).isoformat()
+        cur = self._conn.executemany(
+            """
+            UPDATE ingested_articles
+            SET expired_at = ?
+            WHERE canonical_url = ? AND expired_at IS NULL
+            """,
+            [(now, url) for url in canonical_urls],
+        )
+        self._conn.commit()
+        return cur.rowcount
+
+    def count(self, include_expired: bool = False) -> int:
+        if include_expired:
+            row = self._conn.execute("SELECT COUNT(*) FROM ingested_articles").fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM ingested_articles WHERE expired_at IS NULL"
+            ).fetchone()
         return int(row[0]) if row else 0
