@@ -1,6 +1,6 @@
 # Article Harvester
 
-A Docker Compose + Python system that continuously ingests software engineering & AI articles from RSS feeds, extracts clean Markdown with metadata, syncs them into an **Open WebUI Knowledge Base** via **`oikb`**, and indexes them in **pgvector** using **Ollama** embeddings for semantic search and RAG querying.
+A Docker Compose + Python system that continuously ingests software engineering & AI articles from RSS feeds, extracts clean Markdown with metadata, syncs them into an **Open WebUI Knowledge Base** via **`oikb`**, and indexes them in **pgvector** using **`llama.cpp`** embeddings for semantic search and RAG querying.
 
 ## Architecture
 
@@ -14,15 +14,16 @@ article-harvester  ──writes──▶  ./data/articles/<feed>/*.md
    ▼                                 ▼
 oikb daemon  ────syncs────▶  Open WebUI  ◀──vectors──▶  pgvector (Postgres)
                                  │
-                                 ▼ (embeddings + RAG chat)
-                               Ollama (nomic-embed-text + qwen2.5:3b)
+                                 ├──▶ llama.cpp embeddings (nomic-embed-text-v1.5)
+                                 └──▶ llama.cpp chat (Qwen2.5-3B-Instruct)
 ```
 
 ### Services (`compose.yaml`)
 - **`pgvector`** (`pgvector/pgvector:pg16`, container `article-harvester-pgvector`): Vector storage for Open WebUI's chunked embeddings.
-- **`ollama`** (`ollama/ollama:latest`, container `article-harvester-ollama`): Local embedding (`nomic-embed-text`) and chat (`qwen2.5:3b`) models.
+- **`llamacpp-embed`** (`ghcr.io/ggml-org/llama.cpp:server`, container `article-harvester-llamacpp-embed`): OpenAI-compatible embedding server (`nomic-ai/nomic-embed-text-v1.5-GGUF:Q8_0`, aliased as `nomic-embed-text`).
+- **`llamacpp-chat`** (`ghcr.io/ggml-org/llama.cpp:server`, container `article-harvester-llamacpp-chat`): OpenAI-compatible chat server (`Qwen/Qwen2.5-3B-Instruct-GGUF:Q4_K_M`, aliased as `qwen2.5-3b`).
 - **`open-webui`** (`ghcr.io/open-webui/open-webui:main-slim`, container `article-harvester-open-webui`): Knowledge Base + RAG chat UI on `http://localhost:3000`.
-- **`bootstrap`** (`ghcr.io/andistar12/article-harvester:latest`, container `article-harvester-bootstrap`): One-shot init container that waits for Ollama & Open WebUI, pulls models, creates/verifies the Open WebUI admin user + API key + Knowledge Base (`Tech Articles`) + a chat folder with that KB pre-attached, and writes `oikb` credentials/config into the shared volume.
+- **`bootstrap`** (`ghcr.io/andistar12/article-harvester:latest`, container `article-harvester-bootstrap`): One-shot init container that waits for `llamacpp-embed`, `llamacpp-chat`, and Open WebUI, verifies loaded models, creates/verifies the Open WebUI admin user + API key + Knowledge Base (`Tech Articles`) + a chat folder with that KB pre-attached, and writes `oikb` credentials/config into the shared volume.
 - **`oikb`** (`ghcr.io/open-webui/oikb:latest`, container `article-harvester-oikb`): Runs `oikb daemon` on `http://localhost:8080`, syncing `./data/articles` into the Open WebUI Knowledge Base on schedule and on webhook trigger from `article-harvester`.
 - **`article-harvester`** (`ghcr.io/andistar12/article-harvester:latest`, container `article-harvester`): Configurable Python RSS poller (`feedparser` + `httpx` + `trafilatura`) with URL canonicalization, per-feed keyword filtering, RSS-summary fallback for paywalled/JS-only pages, publication-date retention pruning, and SQLite deduplication (`./data/state/ingestor.db`).
 
@@ -44,7 +45,9 @@ You only need **Docker** and **Docker Compose v2**—everything runs from prebui
    - `WEBUI_SECRET_KEY`: Random secret string for Open WebUI sessions
    - `ADMIN_EMAIL` and `ADMIN_PASSWORD`: Initial Open WebUI admin credentials (created automatically on first boot)
 
-   Optional settings in `.env` include `OLLAMA_EMBED_MODEL`, `OLLAMA_CHAT_MODEL`, `KB_NAME`, `FOLDER_NAME`, `OPEN_WEBUI_PORT`, `OLLAMA_PORT`, `OIKB_PORT`, `OIKB_SYNC_INTERVAL`, and `ERROR_WEBHOOK_URL`.
+   Optional settings in `.env` include `LLAMACPP_EMBED_MODEL`, `LLAMACPP_CHAT_MODEL`, `LLAMACPP_EMBED_HF_REPO`, `LLAMACPP_CHAT_HF_REPO`, `LLAMACPP_EMBED_CTX`, `LLAMACPP_CHAT_CTX`, `LLAMACPP_EMBED_PORT`, `LLAMACPP_CHAT_PORT`, `KB_NAME`, `FOLDER_NAME`, `OPEN_WEBUI_PORT`, `OIKB_PORT`, `OIKB_SYNC_INTERVAL`, and `ERROR_WEBHOOK_URL`.
+
+> **Upgrading from an Ollama deploy?** See [MIGRATION.md](MIGRATION.md) for the step-by-step migration and rollback guide.
 
 3. **Review `feeds.yaml`** and add or customize the RSS feeds you want to harvest (see [Configuration](#configuration) below).
 
@@ -54,10 +57,10 @@ You only need **Docker** and **Docker Compose v2**—everything runs from prebui
    docker compose up -d
    ```
 
-   Watch first-boot initialization (pulling Ollama models and provisioning Open WebUI):
+   Watch first-boot initialization (downloading GGUF models in `llamacpp-embed` / `llamacpp-chat` and provisioning Open WebUI):
 
    ```bash
-   docker compose logs -f bootstrap
+   docker compose logs -f llamacpp-embed llamacpp-chat bootstrap
    ```
 
    Once `bootstrap` exits with status `0`, `oikb` and `article-harvester` start automatically.

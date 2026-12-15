@@ -16,22 +16,61 @@ services:
       retries: 12
       start_period: 5s
 
-  ollama:
-    image: ollama/ollama:latest
-    container_name: article-harvester-ollama
+  llamacpp-embed:
+    image: ghcr.io/ggml-org/llama.cpp:${LLAMACPP_TAG:-server}
+    container_name: article-harvester-llamacpp-embed
     ports:
-      - "${OLLAMA_PORT:-11434}:11434"
+      - "${LLAMACPP_EMBED_PORT:-11435}:8080"
     volumes:
-      - ollama_data:/root/.ollama
+      - llamacpp_data:/root/.cache/llama.cpp
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - -hf
+      - ${LLAMACPP_EMBED_HF_REPO:-nomic-ai/nomic-embed-text-v1.5-GGUF:Q8_0}
+      - --alias
+      - ${LLAMACPP_EMBED_MODEL:-nomic-embed-text}
+      - --embedding
+      - --pooling
+      - mean
+      - -c
+      - ${LLAMACPP_EMBED_CTX:-8192}
     restart: unless-stopped
-    environment: 
-      - OLLAMA_CONTEXT_LENGTH=256000
     healthcheck:
-      test: ["CMD", "ollama", "list"]
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/health || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 12
-      start_period: 10s
+      retries: 30
+      start_period: 30s
+
+  llamacpp-chat:
+    image: ghcr.io/ggml-org/llama.cpp:${LLAMACPP_TAG:-server}
+    container_name: article-harvester-llamacpp-chat
+    ports:
+      - "${LLAMACPP_CHAT_PORT:-11434}:8080"
+    volumes:
+      - llamacpp_data:/root/.cache/llama.cpp
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - -hf
+      - ${LLAMACPP_CHAT_HF_REPO:-Qwen/Qwen2.5-3B-Instruct-GGUF:Q4_K_M}
+      - --alias
+      - ${LLAMACPP_CHAT_MODEL:-qwen2.5-3b}
+      - -c
+      - ${LLAMACPP_CHAT_CTX:-32768}
+      - --jinja
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
 
   open-webui:
     image: ghcr.io/open-webui/open-webui:${OPEN_WEBUI_TAG:-main-slim}
@@ -39,11 +78,16 @@ services:
     ports:
       - "${OPEN_WEBUI_PORT:-3000}:8080"
     environment:
-      - OLLAMA_BASE_URL=http://ollama:11434
+      - ENABLE_OLLAMA_API=false
+      - ENABLE_OPENAI_API=true
+      - OPENAI_API_BASE_URL=http://llamacpp-chat:8080/v1
+      - OPENAI_API_KEY=${LLAMACPP_API_KEY:-sk-local}
       - VECTOR_DB=pgvector
       - PGVECTOR_DB_URL=postgresql://openwebui:${PGVECTOR_PASSWORD:?Set PGVECTOR_PASSWORD in .env}@pgvector:5432/openwebui
-      - RAG_EMBEDDING_ENGINE=ollama
-      - RAG_EMBEDDING_MODEL=${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      - RAG_EMBEDDING_ENGINE=openai
+      - RAG_OPENAI_API_BASE_URL=http://llamacpp-embed:8080/v1
+      - RAG_OPENAI_API_KEY=${LLAMACPP_API_KEY:-sk-local}
+      - RAG_EMBEDDING_MODEL=${LLAMACPP_EMBED_MODEL:-nomic-embed-text}
       - ENABLE_API_KEYS=true
       - ENABLE_SIGNUP=true
       - WEBUI_AUTH=true
@@ -54,7 +98,9 @@ services:
     volumes:
       - open_webui_data:/app/backend/data
     depends_on:
-      ollama:
+      llamacpp-embed:
+        condition: service_healthy
+      llamacpp-chat:
         condition: service_healthy
       pgvector:
         condition: service_healthy
@@ -78,10 +124,11 @@ services:
     user: "0:0"
     entrypoint: ["python", "-m", "ingestor.bootstrap"]
     environment:
-      - OLLAMA_URL=http://ollama:11434
+      - LLAMACPP_EMBED_URL=http://llamacpp-embed:8080
+      - LLAMACPP_CHAT_URL=http://llamacpp-chat:8080
       - OPEN_WEBUI_URL=http://open-webui:8080
-      - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-nomic-embed-text}
-      - OLLAMA_CHAT_MODEL=${OLLAMA_CHAT_MODEL:-qwen2.5:3b}
+      - LLAMACPP_EMBED_MODEL=${LLAMACPP_EMBED_MODEL:-nomic-embed-text}
+      - LLAMACPP_CHAT_MODEL=${LLAMACPP_CHAT_MODEL:-qwen2.5-3b}
       - ADMIN_NAME=${ADMIN_NAME:-Admin}
       - ADMIN_EMAIL=${ADMIN_EMAIL:?Set ADMIN_EMAIL in .env}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
@@ -98,7 +145,9 @@ services:
       - shared_config:/shared
       - oikb_state:/oikb_state
     depends_on:
-      ollama:
+      llamacpp-embed:
+        condition: service_healthy
+      llamacpp-chat:
         condition: service_healthy
       open-webui:
         condition: service_healthy
@@ -161,7 +210,7 @@ services:
 
 volumes:
   pgvector_data:
-  ollama_data:
+  llamacpp_data:
   open_webui_data:
   shared_config:
   oikb_state:

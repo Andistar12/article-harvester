@@ -1,8 +1,7 @@
-"""Bootstrap Ollama models, Open WebUI user / API key / Knowledge Base, and oikb config."""
+"""Bootstrap llama.cpp readiness, Open WebUI user / API key / Knowledge Base, and oikb config."""
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sys
@@ -33,34 +32,33 @@ def wait_for_http(client: httpx.Client, url: str, name: str, retries: int = 90) 
     raise RuntimeError(f"Timed out waiting for {name} at {url}")
 
 
-def ensure_ollama_model(ollama_url: str, model: str) -> None:
-    with httpx.Client(base_url=ollama_url, timeout=60.0) as client:
-        tags_resp = client.get("/api/tags")
-        tags_resp.raise_for_status()
-        existing = {m.get("name", "") for m in tags_resp.json().get("models", [])}
-        # Ollama stores tags like "nomic-embed-text:latest" when pulled without ":tag"
-        candidates = {model, f"{model}:latest"} if ":" not in model else {model}
-        if existing & candidates:
-            log.info("Ollama model already present: %s", model)
-            return
+def verify_llamacpp_model(
+    base_url: str,
+    service_name: str,
+    expected_model: str | None = None,
+) -> list[str]:
+    with httpx.Client(base_url=base_url, timeout=30.0) as client:
+        resp = client.get("/v1/models")
+        resp.raise_for_status()
+        payload = resp.json()
 
-    log.info("Pulling Ollama model '%s' (this may take a minute on first boot)...", model)
-    with httpx.Client(base_url=ollama_url, timeout=httpx.Timeout(600.0, connect=30.0)) as client:
-        with client.stream("POST", "/api/pull", json={"name": model, "stream": True}) as resp:
-            resp.raise_for_status()
-            last_status = ""
-            for line in resp.iter_lines():
-                if not line:
-                    continue
-                try:
-                    data = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                status = data.get("status", "")
-                if status and status != last_status:
-                    log.info("  [%s] %s", model, status)
-                    last_status = status
-    log.info("Ollama model '%s' ready.", model)
+    model_ids = [
+        item.get("id", "")
+        for item in payload.get("data", [])
+        if isinstance(item, dict) and item.get("id")
+    ]
+    if not model_ids:
+        raise RuntimeError(f"{service_name} at {base_url} reported no loaded models on /v1/models")
+
+    log.info("%s ready (models: %s)", service_name, ", ".join(model_ids))
+    if expected_model and expected_model not in model_ids:
+        log.warning(
+            "%s expected model '%s' not found in /v1/models (%s); continuing anyway.",
+            service_name,
+            expected_model,
+            ", ".join(model_ids),
+        )
+    return model_ids
 
 
 def ensure_open_webui_folder(
@@ -239,10 +237,11 @@ def render_oikb_config(
 
 
 def main() -> int:
-    ollama_url = os.getenv("OLLAMA_URL", "http://ollama:11434").rstrip("/")
+    llamacpp_embed_url = os.getenv("LLAMACPP_EMBED_URL", "http://llamacpp-embed:8080").rstrip("/")
+    llamacpp_chat_url = os.getenv("LLAMACPP_CHAT_URL", "http://llamacpp-chat:8080").rstrip("/")
     webui_url = os.getenv("OPEN_WEBUI_URL", "http://open-webui:8080").rstrip("/")
-    embed_model = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
-    chat_model = os.getenv("OLLAMA_CHAT_MODEL", "qwen2.5:3b")
+    embed_model = os.getenv("LLAMACPP_EMBED_MODEL", "nomic-embed-text")
+    chat_model = os.getenv("LLAMACPP_CHAT_MODEL", "qwen2.5-3b")
 
     admin_name = os.getenv("ADMIN_NAME", "Admin")
     admin_email = os.getenv("ADMIN_EMAIL", "").strip()
@@ -271,12 +270,14 @@ def main() -> int:
         os.chown(d, 1000, 1000)
 
     with httpx.Client(timeout=10.0) as client:
-        wait_for_http(client, f"{ollama_url}/api/tags", "Ollama")
+        wait_for_http(client, f"{llamacpp_embed_url}/health", "llama.cpp (embeddings)")
+        if llamacpp_chat_url:
+            wait_for_http(client, f"{llamacpp_chat_url}/health", "llama.cpp (chat)")
         wait_for_http(client, f"{webui_url}/health", "Open WebUI")
 
-    ensure_ollama_model(ollama_url, embed_model)
-    if chat_model:
-        ensure_ollama_model(ollama_url, chat_model)
+    verify_llamacpp_model(llamacpp_embed_url, "llama.cpp (embeddings)", embed_model)
+    if llamacpp_chat_url:
+        verify_llamacpp_model(llamacpp_chat_url, "llama.cpp (chat)", chat_model)
 
     api_key, kb_id = ensure_open_webui_credentials(
         webui_url=webui_url,

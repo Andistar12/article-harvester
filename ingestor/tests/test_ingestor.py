@@ -12,7 +12,11 @@ import httpx
 import pytest
 import yaml
 
-from ingestor.bootstrap import ensure_open_webui_folder, render_oikb_config
+from ingestor.bootstrap import (
+    ensure_open_webui_folder,
+    render_oikb_config,
+    verify_llamacpp_model,
+)
 from ingestor.config import AppConfig, FeedConfig, Settings, load_config
 from ingestor.fetcher import (
     ExtractedArticle,
@@ -807,3 +811,45 @@ feeds:
     assert rc2 == 1
     assert len(webhook_calls) == 2
     assert "broken-feed" in webhook_calls[1]["errors"][0]
+
+
+def test_verify_llamacpp_model_returns_loaded_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/models"
+        return httpx.Response(
+            200,
+            json={"object": "list", "data": [{"id": "nomic-embed-text", "object": "model"}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
+
+    def mock_client(*args, **kwargs):
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr("ingestor.bootstrap.httpx.Client", mock_client)
+
+    models = verify_llamacpp_model("http://llamacpp-embed:8080", "llama.cpp (embeddings)", "nomic-embed-text")
+    assert models == ["nomic-embed-text"]
+
+
+def test_verify_llamacpp_model_raises_when_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"object": "list", "data": []})
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
+
+    def mock_client(*args, **kwargs):
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr("ingestor.bootstrap.httpx.Client", mock_client)
+
+    with pytest.raises(RuntimeError, match="no loaded models"):
+        verify_llamacpp_model("http://llamacpp-chat:8080", "llama.cpp (chat)", "qwen2.5-3b")
